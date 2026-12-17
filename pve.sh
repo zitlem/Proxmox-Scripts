@@ -456,7 +456,7 @@ add_node_to_storage() {
 pick_storage() { # pick_storage "prompt" content [exclude-id] [host-ip] -> prints the chosen storage id
     local title=$1 content=$2 exclude=${3:-} host=${4:-} id type n i=0
     local -a ids=() run=()
-    [[ -n "$host" ]] && run=(ssh -n -o BatchMode=yes "root@$host")
+    [[ -n "$host" ]] && ! is_local "$host" && run=(ssh -n $(ssh_opts "$host") "root@$host")
     while read -r id type; do
         [[ "$id" == "$exclude" ]] && continue
         ids+=("$id"); i=$((i + 1))
@@ -585,38 +585,56 @@ move_guest_disks() {
     echo "If $dst is node-local (ZFS, LVM), migrate the guest with --with-local-disks afterwards."
 }
 
-pick_node() { # prints "name ip" of a chosen online node other than this one
-    local name ip n i=0
+is_local() { # is_local <ip-or-name>: true when it refers to this node
+    [[ "$1" == "$(hostname)" ]] || hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$1"
+}
+
+ssh_opts() { # ssh options PVE uses between nodes (per-node known_hosts + HostKeyAlias)
+    local n
+    n=$(sed -nE "s/^[[:space:]]*\"([^\"]+)\": \{ \"id\": [0-9]+, \"online\": [01], \"ip\": \"$1\".*/\1/p" /etc/pve/.members 2>/dev/null | head -n1)
+    echo "-o BatchMode=yes -o HostKeyAlias=$n -o UserKnownHostsFile=/etc/pve/nodes/$n/ssh_known_hosts"
+}
+
+nodecmd() { # nodecmd <ip> "command" : run on that node (locally if it is this node)
+    local ip=$1; shift
+    if is_local "$ip"; then bash -c "$*"; else ssh -n $(ssh_opts "$ip") "root@$ip" "$*"; fi
+}
+
+pick_node() { # prints "name ip" of a chosen online cluster node (this node included)
+    local name ip n i=0 mark
     local -a nodes=()
     while read -r name ip; do
-        [[ "$name" == "$(hostname)" ]] && continue
         nodes+=("$name $ip"); i=$((i + 1))
-        printf " %2d) %s (%s)\n" "$i" "$name" "$ip" >&2
+        mark=""; is_local "$ip" && mark="  <- this node"
+        printf " %2d) %s (%s)%s\n" "$i" "$name" "$ip" "$mark" >&2
     done < <(sed -nE 's/^[[:space:]]*"([^"]+)": \{ "id": [0-9]+, "online": 1, "ip": "([0-9.]+)".*/\1 \2/p' /etc/pve/.members 2>/dev/null)
-    [[ ${#nodes[@]} -gt 0 ]] || { echo "No other online cluster node found." >&2; return 1; }
-    n=$(ask "Target node: ")
+    [[ ${#nodes[@]} -gt 0 ]] || { echo "No online cluster node found." >&2; return 1; }
+    n=$(ask "Node number: ")
     [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#nodes[@]} )) || return 1
     echo "${nodes[n-1]}"
 }
 
 copy_backups_to_node() {
-    local node ip dst dstdir volid srcfile stem f n i src size
-    local -a vols=() sel=() todo=()
+    local snode sip dnode dip src dst dstdir volid srcfile stem f base n i size a b so
+    local -a vols=() sel=() todo=() files=()
 
-    echo "Backups on which storage (this node)?"
-    src=$(pick_storage "Source storage" backup) || { echo "Cancelled."; return 1; }
-    echo "Copy to which node?"
-    read -r node ip < <(pick_node) || { echo "Cancelled."; return 1; }
-    echo "Which storage on $node?"
-    dst=$(pick_storage "Destination storage" backup "" "$ip") || { echo "Cancelled."; return 1; }
+    echo "Copy backups FROM which node?"
+    read -r snode sip < <(pick_node) || { echo "Cancelled."; return 1; }
+    echo "Backups on which storage of $snode?"
+    src=$(pick_storage "Source storage" backup "" "$sip") || { echo "Cancelled."; return 1; }
+    echo "Copy TO which node?"
+    read -r dnode dip < <(pick_node) || { echo "Cancelled."; return 1; }
+    echo "Which storage on $dnode?"
+    dst=$(pick_storage "Destination storage" backup "" "$dip") || { echo "Cancelled."; return 1; }
+    [[ "$sip" == "$dip" && "$src" == "$dst" ]] && { echo "Source and destination are the same."; return 1; }
 
-    mapfile -t vols < <(pvesm list "$src" --content backup 2>/dev/null | awk 'NR>1 {print $1}')
-    [[ ${#vols[@]} -gt 0 ]] || { echo "No backups on $src."; return 0; }
+    mapfile -t vols < <(nodecmd "$sip" "pvesm list '$src' --content backup 2>/dev/null" | awk 'NR>1 {print $1}')
+    [[ ${#vols[@]} -gt 0 ]] || { echo "No backups on $snode:$src."; return 0; }
     echo
     for i in "${!vols[@]}"; do
-        srcfile=$(pvesm path "${vols[$i]}" 2>/dev/null)
-        size=$([[ -f "$srcfile" ]] && du -h "$srcfile" | cut -f1 || echo "?")
-        printf " %2d) %s  [%s]\n" "$((i + 1))" "${vols[$i]}" "$size"
+        srcfile=$(nodecmd "$sip" "pvesm path '${vols[$i]}' 2>/dev/null")
+        size=$(nodecmd "$sip" "du -h '$srcfile' 2>/dev/null | cut -f1")
+        printf " %2d) %s  [%s]\n" "$((i + 1))" "${vols[$i]}" "${size:-?}"
     done
     n=$(ask "Backup number(s), e.g. 1,3 ('all' for every one, blank to cancel): ")
     n=${n// /}
@@ -631,45 +649,49 @@ copy_backups_to_node() {
     fi
     [[ ${#todo[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
 
-    dstdir=$(ssh -n -o BatchMode=yes "root@$ip" "dirname \"\$(pvesm path '$dst:backup/vzdump-qemu-0-2000_01_01-00_00_00.vma.zst')\"" 2>/dev/null)
+    dstdir=$(nodecmd "$dip" "dirname \"\$(pvesm path '$dst:backup/vzdump-qemu-0-2000_01_01-00_00_00.vma.zst' 2>/dev/null)\"")
     [[ -z "$dstdir" || "$dstdir" == "." ]] && dstdir="/mnt/pve/$dst/dump"
-    ssh -n -o BatchMode=yes "root@$ip" "mkdir -p '$dstdir'" || { echo "Cannot reach $node or create $dstdir"; return 1; }
+    nodecmd "$dip" "mkdir -p '$dstdir'" || { echo "Cannot create $dstdir on $dnode"; return 1; }
 
-    echo "Will copy ${#todo[@]} backup(s) (plus .log/.notes) to $node:$dstdir."
+    echo "Will copy ${#todo[@]} backup(s) (plus .log/.notes) from $snode:$src to $dnode:$dstdir."
     [[ "$(ask 'Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
 
     for volid in "${todo[@]}"; do
-        srcfile=$(pvesm path "$volid" 2>/dev/null)
-        [[ -f "$srcfile" ]] || { echo "Skip $volid (not a local file)."; continue; }
+        srcfile=$(nodecmd "$sip" "pvesm path '$volid' 2>/dev/null")
         stem=$(sed -E 's/\.(vma|tar)(\.[a-z0-9]+)?$//' <<<"$srcfile")
-        for f in "$stem".*; do
-            [[ -f "$f" ]] || continue
-            if command -v rsync >/dev/null; then
-                rsync -ah --progress -e "ssh -o BatchMode=yes" "$f" "root@$ip:$dstdir/"
+        mapfile -t files < <(nodecmd "$sip" "ls -1p '$stem'.* 2>/dev/null | grep -v '/\$'")
+        [[ ${#files[@]} -gt 0 ]] || { echo "Skip $volid (no local file)."; continue; }
+        for f in "${files[@]}"; do
+            base=${f##*/}
+            if [[ "$sip" == "$dip" ]]; then
+                nodecmd "$sip" "cp -a '$f' '$dstdir/'"
             else
-                scp -o BatchMode=yes "$f" "root@$ip:$dstdir/"
+                so=$(ssh_opts "$dip")
+                nodecmd "$sip" "rsync -ah --progress -e 'ssh $so' '$f' 'root@$dip:$dstdir/' || scp $so '$f' 'root@$dip:$dstdir/'"
             fi
-            if [[ "$(stat -c%s "$f")" != "$(ssh -n -o BatchMode=yes "root@$ip" "stat -c%s '$dstdir/$(basename "$f")'" 2>/dev/null)" ]]; then
-                echo "SIZE MISMATCH: $(basename "$f") - do not delete the original."
-            fi
+            a=$(nodecmd "$sip" "stat -c%s '$f'"); b=$(nodecmd "$dip" "stat -c%s '$dstdir/$base' 2>/dev/null")
+            [[ "$a" == "$b" ]] || echo "SIZE MISMATCH: $base ($a vs ${b:-missing}) - do not delete the original."
         done
     done
     echo
-    echo "Done. Originals were left on this node. Check them on $node, then delete the originals yourself."
+    echo "Done. Originals were left on $snode. Check them on $dnode, then delete the originals yourself."
 }
 
 migrate_guests_to_node() {
-    local node ip dst id kind name status cpu n i stopfirst
-    local -a lines=() sel=() todo=()
+    local snode sip dnode dip dst id kind name status cpu n i stopfirst cmd
+    local -a lines=() sel=() todo=() args=()
 
-    echo "Migrate to which node?"
-    read -r node ip < <(pick_node) || { echo "Cancelled."; return 1; }
-    echo "Storage on $node for any node-local disks (blank = keep same storage name):"
-    dst=$(pick_storage "Target storage" images,rootdir "" "$ip") || dst=""
+    echo "Migrate guests FROM which node?"
+    read -r snode sip < <(pick_node) || { echo "Cancelled."; return 1; }
+    echo "Migrate TO which node?"
+    read -r dnode dip < <(pick_node) || { echo "Cancelled."; return 1; }
+    [[ "$sip" == "$dip" ]] && { echo "Source and target are the same node."; return 1; }
+    echo "Storage on $dnode for any node-local disks (blank = keep the same storage name):"
+    dst=$(pick_storage "Target storage" images,rootdir "" "$dip") || dst=""
 
-    while read -r id name status _; do lines+=("qm|$id|$name|$status"); done < <(qm list 2>/dev/null | awk 'NR>1 {print $1, $2, $3}')
-    while read -r id status _ name; do lines+=("pct|$id|$name|$status"); done < <(pct list 2>/dev/null | awk 'NR>1 {print $1, $2, $3, $NF}')
-    [[ ${#lines[@]} -gt 0 ]] || { echo "No guests on this node."; return 0; }
+    while read -r id name status; do lines+=("qm|$id|$name|$status"); done < <(nodecmd "$sip" "qm list 2>/dev/null" | awk 'NR>1 {print $1, $2, $3}')
+    while read -r id status name; do lines+=("pct|$id|$name|$status"); done < <(nodecmd "$sip" "pct list 2>/dev/null" | awk 'NR>1 {print $1, $2, $NF}')
+    [[ ${#lines[@]} -gt 0 ]] || { echo "No guests on $snode."; return 0; }
     echo
     for i in "${!lines[@]}"; do
         IFS='|' read -r kind id name status <<<"${lines[$i]}"
@@ -688,8 +710,8 @@ migrate_guests_to_node() {
     fi
     [[ ${#todo[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
 
-    echo "Will migrate ${#todo[@]} guest(s) to $node${dst:+ (local disks -> $dst)}."
-    echo "VMs with CPU type 'host' are shut down first (live migration between different CPUs can crash them)."
+    echo "Will migrate ${#todo[@]} guest(s) from $snode to $dnode${dst:+ (local disks -> $dst)}."
+    echo "Running VMs with CPU type 'host' can be shut down first (live migration between different CPUs can crash them)."
     echo "Containers restart during migration. Guests on shared/Ceph storage move without copying disks."
     [[ "$(ask 'Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
 
@@ -697,14 +719,14 @@ migrate_guests_to_node() {
         IFS='|' read -r kind id name status <<<"$n"
         echo "--- $kind $id ($name)"
         if [[ "$kind" == "qm" ]]; then
-            local -a args=("$id" "$node" --with-local-disks)
+            args=("$id" "$dnode" --with-local-disks)
             [[ -n "$dst" ]] && args+=(--targetstorage "$dst")
             if [[ "$status" == "running" ]]; then
-                cpu=$(qm config "$id" | awk -F': ' '/^cpu:/ {print $2}')
+                cpu=$(awk -F': ' '/^cpu:/ {print $2; exit}' "/etc/pve/nodes/$snode/qemu-server/$id.conf" 2>/dev/null)
                 if [[ "$cpu" == host* ]]; then
                     stopfirst=$(ask "VM $id uses cpu=host. Shut it down first? [Y/n] ")
                     if [[ ! "$stopfirst" =~ ^[Nn]$ ]]; then
-                        qm shutdown "$id" --timeout 180 || { echo "Shutdown failed, skipping $id."; continue; }
+                        nodecmd "$sip" "qm shutdown $id --timeout 180" || { echo "Shutdown failed, skipping $id."; continue; }
                     else
                         args+=(--online)
                     fi
@@ -712,24 +734,24 @@ migrate_guests_to_node() {
                     args+=(--online)
                 fi
             fi
-            qm migrate "${args[@]}"
+            nodecmd "$sip" "qm migrate ${args[*]}"
         else
-            local -a cargs=("$id" "$node")
-            [[ "$status" == "running" ]] && cargs+=(--restart)
-            [[ -n "$dst" ]] && cargs+=(--target-storage "$dst")
-            pct migrate "${cargs[@]}"
+            args=("$id" "$dnode")
+            [[ "$status" == "running" ]] && args+=(--restart)
+            [[ -n "$dst" ]] && args+=(--target-storage "$dst")
+            nodecmd "$sip" "pct migrate ${args[*]}"
         fi
     done
     echo
-    echo "Done. Check the guests on $node (and start any VM that was shut down for migration)."
+    echo "Done. Check the guests on $dnode (and start any VM that was shut down for migration)."
 }
 
 move_local_storage() {
     echo
     echo " 1) Move backups to another storage (e.g. node-local -> CephFS/NAS)"
     echo " 2) Move guest disks to another storage (e.g. local-lvm -> Ceph or ZFS)"
-    echo " 3) Copy backups to another node (e.g. pve1 local -> pve4 local)"
-    echo " 4) Migrate guests to another node (choose target storage, e.g. local-lvm -> local-zfs)"
+    echo " 3) Copy backups between nodes (any node to any node)"
+    echo " 4) Migrate guests between nodes (any to any, choose target storage)"
     case "$(ask 'Select: ')" in
         1) move_backups ;;
         2) move_guest_disks ;;
