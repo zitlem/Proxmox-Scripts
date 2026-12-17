@@ -937,6 +937,22 @@ REMOTE
             fi
         done
     fi
+    # 5) Ceph leftovers: empty CRUSH host bucket and the node's mgr/mds auth keys
+    if command -v ceph >/dev/null && timeout 15 ceph -s >/dev/null 2>&1; then
+        if timeout 15 ceph osd tree 2>/dev/null | grep -qE "[[:space:]]host[[:space:]]+$node[[:space:]]*$"; then
+            echo "Ceph still has a CRUSH host bucket '$node' (Ceph refuses to remove it if it still holds OSDs)."
+            if [[ "$(ask 'Remove it? [y/N] ')" =~ ^[Yy]$ ]]; then
+                ceph osd crush remove "$node" || echo "Could not remove it - destroy the node's OSDs first."
+            fi
+        fi
+        for t in "mgr.$node" "mds.$node"; do
+            if ceph auth get "$t" >/dev/null 2>&1; then
+                echo "Leftover Ceph key: $t"
+                [[ "$(ask "Delete $t? [y/N] ")" =~ ^[Yy]$ ]] && ceph auth del "$t"
+            fi
+        done
+    fi
+
     echo
     echo "Done. Also remove $node's SSH keys from /etc/pve/priv/authorized_keys if you want, and"
     echo "check Datacenter -> HA and Ceph (ceph -s) look healthy."
