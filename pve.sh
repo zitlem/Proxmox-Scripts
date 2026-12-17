@@ -768,7 +768,7 @@ move_local_storage() {
 # Run this on a DIFFERENT, healthy node of the cluster.
 # ---------------------------------------------------------------------------
 remove_node_from_cluster() {
-    local node online ip t out guests=0 ceph_found="" ha_refs cfg=/etc/pve/storage.cfg
+    local node online ip t out guests=0 ceph_found="" ha_refs cfg=/etc/pve/storage.cfg separate=0 cephclean=0 i remote
     local id type nodes new backup line
     local -a others=() stor_id=() stor_nodes=()
 
@@ -788,9 +788,16 @@ remove_node_from_cluster() {
 
     online=$(sed -nE "s/^[[:space:]]*\"$node\": \{ \"id\": [0-9]+, \"online\": ([01]).*/\1/p" /etc/pve/.members)
     if [[ "$online" == "1" ]]; then
-        echo "$node is still ONLINE. Shut it down first and keep it off the cluster network"
-        echo "(or wipe/reinstall it) - it must never rejoin with its old cluster config."
-        return 1
+        ip=$(sed -nE "s/^.*\"$node\": \{ \"id\": [0-9]+, \"online\": [01], \"ip\": \"([0-9.]+)\".*/\1/p" /etc/pve/.members)
+        echo "$node is still ONLINE. The normal procedure is to shut it down first."
+        echo "Alternative: this script can separate it from the cluster while it keeps running:"
+        echo "  - stops HA and cluster services on $node and makes it a standalone node"
+        echo "  - deletes the other nodes' configs from $node (so it cannot start their guests)"
+        echo "  - then removes it from the cluster from this node"
+        echo "Afterwards reinstall it or keep it off the cluster network; do not reuse the old setup."
+        [[ "$(ask "Separate the running node $node and remove it? [y/N] ")" =~ ^[Yy]$ ]] || { echo "Cancelled - shut it down and run this again."; return 0; }
+        [[ -n "$ip" ]] || { echo "Cannot find the IP of $node."; return 1; }
+        separate=1
     fi
 
     # 1) guests still configured on the node
@@ -824,10 +831,59 @@ remove_node_from_cluster() {
         echo "Edit those (Datacenter -> HA) after removal, or HA may keep trying to use it."
     fi
 
+    if (( separate )); then
+        echo "Also remove the Ceph config and keyrings from $node (stops it talking to the Ceph cluster)?"
+        [[ "$(ask '[y/N] ')" =~ ^[Yy]$ ]] && cephclean=1
+    fi
     echo
-    echo "About to run: pvecm delnode $node"
+    (( separate )) && echo "About to separate $node ($ip) from the cluster, then run: pvecm delnode $node"
+    (( separate )) || echo "About to run: pvecm delnode $node"
     echo "This cannot be undone. The node must not be powered on in this cluster again."
     [[ "$(ask "Type the node name ($node) to confirm: ")" == "$node" ]] || { echo "Cancelled."; return 0; }
+
+    if (( separate )); then
+        remote=$(cat <<REMOTE
+NODE=$node
+CEPHCLEAN=$cephclean
+echo "[1/4] stopping HA and cluster services"
+systemctl stop pve-ha-lrm pve-ha-crm 2>/dev/null
+systemctl stop pve-cluster corosync || exit 10
+echo "[2/4] making the node standalone"
+pmxcfs -l || exit 11
+rm /etc/pve/corosync.conf 2>/dev/null
+rm -r /etc/corosync/* 2>/dev/null
+killall pmxcfs
+sleep 1
+systemctl start pve-cluster || exit 12
+sleep 3
+# safety: only delete anything if the node is really standalone now
+if [ -e /etc/pve/corosync.conf ] || [ -e /etc/corosync/corosync.conf ] || systemctl is-active --quiet corosync; then
+    echo "Node still looks clustered - aborting before deleting anything."; exit 13
+fi
+echo "[3/4] removing other nodes' configs from this node"
+for d in /etc/pve/nodes/*; do
+    [ "\$(basename "\$d")" = "\$NODE" ] || rm -r "\$d"
+done
+if [ "\$CEPHCLEAN" = 1 ]; then
+    echo "[4/4] removing Ceph config and keyrings"
+    systemctl stop ceph.target 2>/dev/null
+    rm /etc/pve/ceph.conf 2>/dev/null
+    rm -r /etc/pve/priv/ceph /etc/pve/priv/ceph.* 2>/dev/null
+fi
+echo "Separated."
+REMOTE
+)
+        echo "Separating $node ..."
+        if ! ssh $(ssh_opts "$ip") "root@$ip" 'bash -s' <<<"$remote"; then
+            echo "Separation failed on $node (see output above). Nothing was removed from the cluster."
+            return 1
+        fi
+        echo "Waiting for the cluster to see $node as offline ..."
+        for i in $(seq 1 30); do
+            [[ "$(sed -nE "s/^[[:space:]]*\"$node\": \{ \"id\": [0-9]+, \"online\": ([01]).*/\1/p" /etc/pve/.members)" == "0" ]] && break
+            sleep 2
+        done
+    fi
 
     if ! pvecm delnode "$node"; then
         echo "pvecm delnode failed - nothing else was changed."
