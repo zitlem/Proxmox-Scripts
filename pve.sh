@@ -371,8 +371,8 @@ format_drive() {
 # automatically, so restricted storage shows as unavailable on it.
 # ---------------------------------------------------------------------------
 add_node_to_storage() {
-    local cfg=/etc/pve/storage.cfg node line id type nodes confirm backup i
-    local -a todo_id=() todo_nodes=() restricted=()
+    local cfg=/etc/pve/storage.cfg node line id type nodes pick backup i n
+    local -a cand_id=() cand_nodes=() todo_id=() todo_nodes=() restricted=() sel=()
 
     command -v pvesm >/dev/null && [[ -r "$cfg" ]] || { echo "Not a Proxmox VE node ($cfg not found)."; return 1; }
 
@@ -401,22 +401,38 @@ add_node_to_storage() {
     for line in "${restricted[@]}"; do
         IFS=$'\t' read -r id type nodes <<<"$line"
         if [[ ",$nodes," == *",$node,"* ]]; then
-            echo "  $id ($type): already includes $node  [$nodes]"
+            echo "     $id ($type): already includes $node  [$nodes]"
         else
-            echo "  $id ($type): $nodes  ->  $nodes,$node"
-            todo_id+=("$id")
-            todo_nodes+=("$nodes,$node")
+            cand_id+=("$id")
+            cand_nodes+=("$nodes,$node")
+            printf " %2d) %s (%s): %s  ->  %s,%s\n" "${#cand_id[@]}" "$id" "$type" "$nodes" "$nodes" "$node"
         fi
     done
     echo
 
-    if [[ ${#todo_id[@]} -eq 0 ]]; then
+    if [[ ${#cand_id[@]} -eq 0 ]]; then
         echo "$node is already in every restricted storage - nothing to do."
         return 0
     fi
 
-    confirm=$(ask "Apply these changes? [y/N] ")
-    [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+    pick=$(ask "Storage number(s) to update, e.g. 2 or 1,2 ('all' for every one, blank to cancel): ")
+    pick=${pick// /}
+    if [[ "${pick,,}" == "all" ]]; then
+        for ((i = 0; i < ${#cand_id[@]}; i++)); do todo_id+=("${cand_id[i]}"); todo_nodes+=("${cand_nodes[i]}"); done
+    elif [[ -n "$pick" ]]; then
+        IFS=',' read -ra sel <<<"$pick"
+        for n in "${sel[@]}"; do
+            if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#cand_id[@]} )); then
+                todo_id+=("${cand_id[n-1]}"); todo_nodes+=("${cand_nodes[n-1]}")
+            else
+                echo "Invalid selection: '$n'. Cancelled."; return 1
+            fi
+        done
+    fi
+    [[ ${#todo_id[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
+
+    echo "Will update: ${todo_id[*]}"
+    [[ "$(ask 'Apply? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
 
     backup="/root/storage.cfg.backup.$(date +%Y%m%d_%H%M%S)"
     cp "$cfg" "$backup" && echo "Backed up storage.cfg to $backup"
