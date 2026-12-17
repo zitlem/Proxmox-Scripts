@@ -11,6 +11,12 @@ bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/l
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve.sh)
 ```
 
+## Add a new node to NAS/restricted storage
+A node that joins the cluster is not added to a storage's "nodes" list automatically, so restricted storage (NAS, NFS, CIFS...) shows as unavailable on it. Run on the new node (or any node; use `-n <name>` to pick the node, `--dry-run` to preview):
+```bash
+bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve-add-node-to-storage.sh)
+```
+
 ## proxmenux
 ```bash
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/MacRimi/ProxMenux/main/install_proxmenux.sh)"
