@@ -291,6 +291,89 @@ cleanup_pve() {
 }
 
 # ---------------------------------------------------------------------------
+# Format (wipe) drives so they are blank and ready for Ceph OSDs
+# ---------------------------------------------------------------------------
+disk_protect_reason() { # prints a reason if the disk must not be wiped
+    local dev="$1"
+    if lsblk -nro MOUNTPOINTS "$dev" | grep -q .; then
+        echo "mounted or swap"; return
+    fi
+    if command -v zpool >/dev/null &&
+       zpool status -LP 2>/dev/null | grep -Eq "${dev}(p?[0-9]+)?([[:space:]]|$)"; then
+        echo "in a ZFS pool"; return
+    fi
+}
+
+format_drive() {
+    local -a devs=()
+    local dev size model reason tag i choice target confirm vg p
+    echo
+    echo "Disks:"
+    while read -r dev size; do
+        [[ "$dev" == /dev/loop* || "$dev" == /dev/zd* || "$dev" == /dev/rbd* ]] && continue
+        model=$(lsblk -dno MODEL "$dev" 2>/dev/null | sed 's/ *$//')
+        reason=$(disk_protect_reason "$dev")
+        tag=""
+        if [[ -n "$reason" ]]; then
+            tag="  [PROTECTED: $reason]"
+        elif lsblk -nro NAME "$dev" | grep -q '^ceph--'; then
+            tag="  [has Ceph OSD data]"
+        elif [[ -n "$(lsblk -nro FSTYPE "$dev" | tr -d '[:space:]')" ]]; then
+            tag="  [has data]"
+        fi
+        devs+=("$dev")
+        printf " %2d) %-14s %8s  %s%s\n" "${#devs[@]}" "$dev" "$size" "$model" "$tag"
+    done < <(lsblk -dpnr -o NAME,SIZE,TYPE | awk '$3=="disk"{print $1, $2}')
+
+    if [[ ${#devs[@]} -eq 0 ]]; then
+        echo "No disks found."
+        return 0
+    fi
+
+    choice=$(ask "Disk number to wipe (blank to cancel): ")
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#devs[@]} )) || { echo "Cancelled."; return 0; }
+    target="${devs[choice-1]}"
+
+    reason=$(disk_protect_reason "$target")
+    if [[ -n "$reason" ]]; then
+        echo "Refusing: $target is $reason."
+        return 1
+    fi
+
+    echo
+    lsblk "$target"
+    echo
+    if lsblk -nro NAME "$target" | grep -q '^ceph--'; then
+        echo "WARNING: this disk holds Ceph OSD data. Destroy the OSD first"
+        echo "(UI: Node > Ceph > OSD > More > Destroy, or: pveceph osd destroy <id> --cleanup)."
+        [[ "$(ask 'The OSD is already destroyed or stopped. Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+    fi
+    echo "This will PERMANENTLY ERASE everything on $target."
+    confirm=$(ask "Type the device path ($target) to confirm: ")
+    if [[ "$confirm" != "$target" ]]; then
+        echo "Does not match. Cancelled."
+        return 0
+    fi
+
+    # Remove any LVM volume groups that live on this disk
+    for p in $(lsblk -nrpo NAME "$target"); do
+        vg=$(pvs --noheadings -o vg_name "$p" 2>/dev/null | tr -d ' ')
+        [[ -n "$vg" ]] && { echo "Removing volume group $vg"; vgremove -ff -y "$vg"; }
+    done
+
+    echo "Wiping $target ..."
+    # shellcheck disable=SC2046
+    wipefs -af $(lsblk -nrpo NAME "$target" | tac) || return
+    sgdisk --zap-all "$target" >/dev/null 2>&1 || true
+    dd if=/dev/zero of="$target" bs=1M count=100 conv=fsync status=none
+    partprobe "$target" 2>/dev/null || true
+    udevadm settle
+
+    echo "Done. $target is blank."
+    echo "Create the OSD in the UI (Node > Ceph > OSD > Create) or: pveceph osd create $target"
+}
+
+# ---------------------------------------------------------------------------
 # Menu
 # ---------------------------------------------------------------------------
 while true; do
@@ -300,12 +383,14 @@ while true; do
     echo " 2) Update PVE (no-subscription repos + full-upgrade)"
     echo " 3) Configure VLAN-aware bridge (vmbr0)"
     echo " 4) Cleanup (old kernels, apt cache, leftover backups)"
+    echo " 5) Format a drive (wipe for Ceph)"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
         2) update_pve ;;
         3) configure_vlan ;;
         4) cleanup_pve ;;
+        5) format_drive ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac

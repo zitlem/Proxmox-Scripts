@@ -1,17 +1,12 @@
 # Proxmox Scripts
 
 
-## One-Line Installation VLAN Script )
-```bash
-bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/proxmox_vlan.sh)
-```
-
 ## One-Line Linux Set Static IP)
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/linux-set-static-ip.sh)
 ```
 
-## One-Line PVE Menu (remove subscription nag, update PVE)
+## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives for Ceph)
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve.sh)
 ```
