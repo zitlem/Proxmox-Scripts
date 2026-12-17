@@ -11,9 +11,9 @@ bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/p
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/linux-set-static-ip.sh)
 ```
 
-## One-Line PVE Update (switch to no-subscription repos and update to latest)
+## One-Line PVE Menu (remove subscription nag, update PVE)
 ```bash
-bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve-update.sh)
+bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve.sh)
 ```
 
 ## proxmenux
