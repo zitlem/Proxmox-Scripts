@@ -260,6 +260,37 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Cleanup (old kernels, apt cache, script backups)
+# ---------------------------------------------------------------------------
+cleanup_pve() {
+    echo "Removing unused packages and old kernels..."
+    apt-get -y autoremove --purge
+    apt-get -y clean
+
+    local backups
+    backups=$(ls -1 /etc/network/interfaces.backup.* /etc/hosts.backup.* 2>/dev/null)
+    if [[ -n "$backups" ]]; then
+        echo
+        echo "Backups left by the VLAN option:"
+        echo "$backups"
+        if [[ "$(ask 'Delete these backups? [y/N] ')" =~ ^[Yy]$ ]]; then
+            echo "$backups" | xargs rm -f
+            echo "Deleted."
+        fi
+    fi
+
+    if [[ -f "$JS.bak" ]]; then
+        echo
+        echo "Found $JS.bak (backup from the nag patch)."
+        if [[ "$(ask 'Delete it? [y/N] ')" =~ ^[Yy]$ ]]; then
+            rm -f "$JS.bak"
+            echo "Deleted."
+        fi
+    fi
+    echo "Cleanup done."
+}
+
+# ---------------------------------------------------------------------------
 # Menu
 # ---------------------------------------------------------------------------
 while true; do
@@ -268,11 +299,13 @@ while true; do
     echo " 1) Remove subscription nag"
     echo " 2) Update PVE (no-subscription repos + full-upgrade)"
     echo " 3) Configure VLAN-aware bridge (vmbr0)"
+    echo " 4) Cleanup (old kernels, apt cache, leftover backups)"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
         2) update_pve ;;
         3) configure_vlan ;;
+        4) cleanup_pve ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac
