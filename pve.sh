@@ -291,7 +291,7 @@ cleanup_pve() {
 }
 
 # ---------------------------------------------------------------------------
-# Format (wipe) drives so they are blank and ready for Ceph OSDs
+# Format (wipe) drives so they are blank
 # ---------------------------------------------------------------------------
 disk_protect_reason() { # prints a reason if the disk must not be wiped
     local dev="$1"
@@ -316,8 +316,6 @@ format_drive() {
         tag=""
         if [[ -n "$reason" ]]; then
             tag="  [PROTECTED: $reason]"
-        elif lsblk -nro NAME "$dev" | grep -q '^ceph--'; then
-            tag="  [has Ceph OSD data]"
         elif [[ -n "$(lsblk -nro FSTYPE "$dev" | tr -d '[:space:]')" ]]; then
             tag="  [has data]"
         fi
@@ -343,11 +341,6 @@ format_drive() {
     echo
     lsblk "$target"
     echo
-    if lsblk -nro NAME "$target" | grep -q '^ceph--'; then
-        echo "WARNING: this disk holds Ceph OSD data. Destroy the OSD first"
-        echo "(UI: Node > Ceph > OSD > More > Destroy, or: pveceph osd destroy <id> --cleanup)."
-        [[ "$(ask 'The OSD is already destroyed or stopped. Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
-    fi
     echo "This will PERMANENTLY ERASE everything on $target."
     confirm=$(ask "Type the device path ($target) to confirm: ")
     if [[ "$confirm" != "$target" ]]; then
@@ -370,7 +363,73 @@ format_drive() {
     udevadm settle
 
     echo "Done. $target is blank."
-    echo "Create the OSD in the UI (Node > Ceph > OSD > Create) or: pveceph osd create $target"
+}
+
+# ---------------------------------------------------------------------------
+# Add a node to node-restricted storage (NAS, NFS, CIFS...)
+# A node that joins the cluster is not added to a storage's "nodes" list
+# automatically, so restricted storage shows as unavailable on it.
+# ---------------------------------------------------------------------------
+add_node_to_storage() {
+    local cfg=/etc/pve/storage.cfg node line id type nodes confirm backup i
+    local -a todo_id=() todo_nodes=() restricted=()
+
+    command -v pvesm >/dev/null && [[ -r "$cfg" ]] || { echo "Not a Proxmox VE node ($cfg not found)."; return 1; }
+
+    node=$(ask "Node to add [$(hostname)]: ")
+    node=${node:-$(hostname)}
+    if [[ -d /etc/pve/nodes && ! -d "/etc/pve/nodes/$node" ]]; then
+        echo "Warning: '$node' not found in /etc/pve/nodes - has it joined the cluster?"
+    fi
+
+    # "id<TAB>type<TAB>nodes" for each storage that has a nodes restriction
+    mapfile -t restricted < <(awk '
+        /^[A-Za-z0-9_-]+:[ \t]+/ {
+            if (id != "" && nodes != "") print id "\t" type "\t" nodes
+            type = $1; sub(/:$/, "", type); id = $2; nodes = ""; next
+        }
+        /^[ \t]+nodes[ \t]+/ { nodes = $2 }
+        END { if (id != "" && nodes != "") print id "\t" type "\t" nodes }
+    ' "$cfg")
+
+    if [[ ${#restricted[@]} -eq 0 ]]; then
+        echo "No storage is restricted to specific nodes - nothing to do."
+        return 0
+    fi
+
+    echo
+    for line in "${restricted[@]}"; do
+        IFS=$'\t' read -r id type nodes <<<"$line"
+        if [[ ",$nodes," == *",$node,"* ]]; then
+            echo "  $id ($type): already includes $node  [$nodes]"
+        else
+            echo "  $id ($type): $nodes  ->  $nodes,$node"
+            todo_id+=("$id")
+            todo_nodes+=("$nodes,$node")
+        fi
+    done
+    echo
+
+    if [[ ${#todo_id[@]} -eq 0 ]]; then
+        echo "$node is already in every restricted storage - nothing to do."
+        return 0
+    fi
+
+    confirm=$(ask "Apply these changes? [y/N] ")
+    [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+
+    backup="/root/storage.cfg.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$cfg" "$backup" && echo "Backed up storage.cfg to $backup"
+
+    for i in "${!todo_id[@]}"; do
+        if pvesm set "${todo_id[$i]}" --nodes "${todo_nodes[$i]}"; then
+            echo "Updated ${todo_id[$i]}"
+        else
+            echo "Failed to update ${todo_id[$i]}"
+        fi
+    done
+    echo
+    pvesm status 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -383,7 +442,8 @@ while true; do
     echo " 2) Update PVE (no-subscription repos + full-upgrade)"
     echo " 3) Configure VLAN-aware bridge (vmbr0)"
     echo " 4) Cleanup (old kernels, apt cache, leftover backups)"
-    echo " 5) Format a drive (wipe for Ceph)"
+    echo " 5) Format a drive (wipe)"
+    echo " 6) Add a node to NAS/restricted storage"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
@@ -391,6 +451,7 @@ while true; do
         3) configure_vlan ;;
         4) cleanup_pve ;;
         5) format_drive ;;
+        6) add_node_to_storage ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac

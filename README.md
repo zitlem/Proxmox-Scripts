@@ -6,15 +6,9 @@
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/linux-set-static-ip.sh)
 ```
 
-## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives for Ceph)
+## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives, add node to NAS/restricted storage)
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve.sh)
-```
-
-## Add a new node to NAS/restricted storage
-A node that joins the cluster is not added to a storage's "nodes" list automatically, so restricted storage (NAS, NFS, CIFS...) shows as unavailable on it. Run on the new node (or any node; use `-n <name>` to pick the node, `--dry-run` to preview):
-```bash
-bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve-add-node-to-storage.sh)
 ```
 
 ## proxmenux
