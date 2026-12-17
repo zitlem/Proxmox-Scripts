@@ -449,6 +449,153 @@ add_node_to_storage() {
 }
 
 # ---------------------------------------------------------------------------
+# Move node-local data (backups, guest disks) to another storage
+# Works with any storage type: dir, LVM-thin, ZFS, Ceph, NFS, CIFS...
+# Nothing is deleted from the source unless you say so.
+# ---------------------------------------------------------------------------
+pick_storage() { # pick_storage "prompt" content [exclude-id] -> prints the chosen storage id
+    local title=$1 content=$2 exclude=${3:-} id type n i=0
+    local -a ids=()
+    while read -r id type; do
+        [[ "$id" == "$exclude" ]] && continue
+        ids+=("$id"); i=$((i + 1))
+        printf " %2d) %s (%s)\n" "$i" "$id" "$type" >&2
+    done < <(pvesm status --content "$content" 2>/dev/null | awk 'NR>1 && $3=="active" {print $1, $2}')
+    [[ ${#ids[@]} -gt 0 ]] || { echo "No active storage with '$content' content." >&2; return 1; }
+    n=$(ask "$title: ")
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#ids[@]} )) || return 1
+    echo "${ids[n-1]}"
+}
+
+move_backups() {
+    local src dst dstdir volid srcfile stem f n i size
+    local -a vols=() sel=() todo=()
+
+    echo "Backups on which storage?"
+    src=$(pick_storage "Source storage" backup) || { echo "Cancelled."; return 1; }
+    echo "Copy them to which storage?"
+    dst=$(pick_storage "Destination storage" backup "$src") || { echo "Cancelled."; return 1; }
+
+    mapfile -t vols < <(pvesm list "$src" --content backup 2>/dev/null | awk 'NR>1 {print $1}')
+    [[ ${#vols[@]} -gt 0 ]] || { echo "No backups on $src."; return 0; }
+    echo
+    for i in "${!vols[@]}"; do
+        srcfile=$(pvesm path "${vols[$i]}" 2>/dev/null)
+        size=$([[ -f "$srcfile" ]] && du -h "$srcfile" | cut -f1 || echo "?")
+        printf " %2d) %s  [%s]\n" "$((i + 1))" "${vols[$i]}" "$size"
+    done
+    n=$(ask "Backup number(s), e.g. 1,3 ('all' for every one, blank to cancel): ")
+    n=${n// /}
+    if [[ "${n,,}" == "all" ]]; then
+        todo=("${vols[@]}")
+    elif [[ -n "$n" ]]; then
+        IFS=',' read -ra sel <<<"$n"
+        for i in "${sel[@]}"; do
+            [[ "$i" =~ ^[0-9]+$ ]] && (( i >= 1 && i <= ${#vols[@]} )) || { echo "Invalid selection '$i'."; return 1; }
+            todo+=("${vols[i-1]}")
+        done
+    fi
+    [[ ${#todo[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
+
+    dstdir=$(dirname "$(pvesm path "$dst:backup/vzdump-qemu-0-2000_01_01-00_00_00.vma.zst" 2>/dev/null)")
+    [[ "$dstdir" == "." || -z "$dstdir" ]] && dstdir="/mnt/pve/$dst/dump"
+    mkdir -p "$dstdir" || { echo "Cannot create $dstdir"; return 1; }
+
+    echo "Will copy ${#todo[@]} backup(s) (plus .log/.notes) from $src to $dstdir."
+    [[ "$(ask 'Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+
+    for volid in "${todo[@]}"; do
+        srcfile=$(pvesm path "$volid" 2>/dev/null)
+        [[ -f "$srcfile" ]] || { echo "Skip $volid (not a local file)."; continue; }
+        stem=$(sed -E 's/\.(vma|tar)(\.[a-z0-9]+)?$//' <<<"$srcfile")
+        for f in "$stem".*; do
+            [[ -f "$f" ]] || continue
+            if command -v rsync >/dev/null; then rsync -ah --progress "$f" "$dstdir/"; else cp -av "$f" "$dstdir/"; fi
+            if [[ "$(stat -c%s "$f")" != "$(stat -c%s "$dstdir/$(basename "$f")")" ]]; then
+                echo "SIZE MISMATCH: $(basename "$f") - do not delete the original."
+            fi
+        done
+    done
+    echo
+    echo "Done. Originals were left on $src. Check they appear on the VM's Backup tab,"
+    echo "then delete the originals yourself once you have confirmed."
+}
+
+move_guest_disks() {
+    local src dst id key val vol kind cmd del status n i
+    local -a lines=() sel=() todo=()
+
+    echo "Move disks away from which storage?"
+    src=$(pick_storage "Source storage" images) || { echo "Cancelled."; return 1; }
+    echo "Move them to which storage?"
+    dst=$(pick_storage "Destination storage" images "$src") || { echo "Cancelled."; return 1; }
+
+    # "kind|id|key|name" for every disk of a guest on THIS node that lives on $src
+    for id in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
+        while IFS=': ' read -r key val; do
+            [[ "$key" =~ ^(scsi|sata|ide|virtio|efidisk|tpmstate)[0-9]*$ ]] || continue
+            [[ "$val" == "$src:"* && "$val" != *media=cdrom* ]] && lines+=("qm|$id|$key|${val%%,*}")
+        done < <(qm config "$id" 2>/dev/null)
+    done
+    for id in $(pct list 2>/dev/null | awk 'NR>1 {print $1}'); do
+        while IFS=': ' read -r key val; do
+            [[ "$key" =~ ^(rootfs|mp[0-9]+)$ ]] || continue
+            [[ "$val" == "$src:"* ]] && lines+=("pct|$id|$key|${val%%,*}")
+        done < <(pct config "$id" 2>/dev/null)
+    done
+    [[ ${#lines[@]} -gt 0 ]] || { echo "No guest disks on $src on this node."; return 0; }
+
+    echo
+    for i in "${!lines[@]}"; do
+        IFS='|' read -r kind id key vol <<<"${lines[$i]}"
+        printf " %2d) %s %s  %s  %s\n" "$((i + 1))" "$kind" "$id" "$key" "$vol"
+    done
+    n=$(ask "Disk number(s), e.g. 1,3 ('all' for every one, blank to cancel): ")
+    n=${n// /}
+    if [[ "${n,,}" == "all" ]]; then
+        todo=("${lines[@]}")
+    elif [[ -n "$n" ]]; then
+        IFS=',' read -ra sel <<<"$n"
+        for i in "${sel[@]}"; do
+            [[ "$i" =~ ^[0-9]+$ ]] && (( i >= 1 && i <= ${#lines[@]} )) || { echo "Invalid selection '$i'."; return 1; }
+            todo+=("${lines[i-1]}")
+        done
+    fi
+    [[ ${#todo[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
+
+    del=0
+    [[ "$(ask "Delete each source disk after a successful copy? [y/N] ")" =~ ^[Yy]$ ]] && del=1
+    echo "Will move ${#todo[@]} disk(s) from $src to $dst (delete source: $del)."
+    echo "VMs move live. Containers must be stopped and are skipped if running."
+    [[ "$(ask 'Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+
+    for n in "${todo[@]}"; do
+        IFS='|' read -r kind id key vol <<<"$n"
+        if [[ "$kind" == "qm" ]]; then
+            qm disk move "$id" "$key" "$dst" --delete "$del"
+        else
+            status=$(pct status "$id" | awk '{print $2}')
+            [[ "$status" == "stopped" ]] || { echo "Skip CT $id: running (stop it first)."; continue; }
+            pct move-volume "$id" "$key" "$dst" --delete "$del"
+        fi
+    done
+    echo
+    echo "Done. The guests are on shared storage now only if $dst is shared (Ceph, NFS...)."
+    echo "If $dst is node-local (ZFS, LVM), migrate the guest with --with-local-disks afterwards."
+}
+
+move_local_storage() {
+    echo
+    echo " 1) Move backups to another storage (e.g. node-local -> CephFS/NAS)"
+    echo " 2) Move guest disks to another storage (e.g. local-lvm -> Ceph or ZFS)"
+    case "$(ask 'Select: ')" in
+        1) move_backups ;;
+        2) move_guest_disks ;;
+        *) echo "Cancelled." ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
 # Menu
 # ---------------------------------------------------------------------------
 while true; do
@@ -460,6 +607,7 @@ while true; do
     echo " 4) Cleanup (old kernels, apt cache, leftover backups)"
     echo " 5) Format a drive (wipe)"
     echo " 6) Add a node to NAS/restricted storage"
+    echo " 7) Move local backups / guest disks to another storage"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
@@ -468,6 +616,7 @@ while true; do
         4) cleanup_pve ;;
         5) format_drive ;;
         6) add_node_to_storage ;;
+        7) move_local_storage ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac
