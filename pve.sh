@@ -615,28 +615,42 @@ pick_node() { # prints "name ip" of a chosen online cluster node (this node incl
 }
 
 copy_backups_to_node() {
-    local snode sip dnode dip src dst dstdir volid srcfile stem f base n i size a b so
+    local snode sip dnode dip src dst dstdir volid srcfile stem f base n i size a b so ctype cprefix cdummy cfallback
     local -a vols=() sel=() todo=() files=()
 
-    echo "Copy backups FROM which node?"
+    echo "What do you want to copy?"
+    echo "  1) Backups (vzdump)"
+    echo "  2) ISO images"
+    echo "  3) Container templates"
+    echo "  4) Snippets"
+    echo "  5) Import images (disk images to import)"
+    case "$(ask 'Select: ')" in
+        1) ctype=backup;  cprefix=backup;  cdummy=vzdump-qemu-0-2000_01_01-00_00_00.vma.zst; cfallback=dump ;;
+        2) ctype=iso;     cprefix=iso;     cdummy=x.iso;       cfallback=template/iso ;;
+        3) ctype=vztmpl;  cprefix=vztmpl;  cdummy=x.tar.zst;   cfallback=template/cache ;;
+        4) ctype=snippets; cprefix=snippets; cdummy=x;         cfallback=snippets ;;
+        5) ctype=import;  cprefix=import;  cdummy=x.qcow2;    cfallback=import ;;
+        *) echo "Cancelled."; return 0 ;;
+    esac
+    echo "Copy $ctype FROM which node?"
     read -r snode sip < <(pick_node) || { echo "Cancelled."; return 1; }
-    echo "Backups on which storage of $snode?"
-    src=$(pick_storage "Source storage" backup "" "$sip") || { echo "Cancelled."; return 1; }
+    echo "$ctype on which storage of $snode?"
+    src=$(pick_storage "Source storage" "$ctype" "" "$sip") || { echo "Cancelled."; return 1; }
     echo "Copy TO which node?"
     read -r dnode dip < <(pick_node) || { echo "Cancelled."; return 1; }
     echo "Which storage on $dnode?"
-    dst=$(pick_storage "Destination storage" backup "" "$dip") || { echo "Cancelled."; return 1; }
+    dst=$(pick_storage "Destination storage" "$ctype" "" "$dip") || { echo "Cancelled."; return 1; }
     [[ "$sip" == "$dip" && "$src" == "$dst" ]] && { echo "Source and destination are the same."; return 1; }
 
-    mapfile -t vols < <(nodecmd "$sip" "pvesm list '$src' --content backup 2>/dev/null" | awk 'NR>1 {print $1}')
-    [[ ${#vols[@]} -gt 0 ]] || { echo "No backups on $snode:$src."; return 0; }
+    mapfile -t vols < <(nodecmd "$sip" "pvesm list '$src' --content $ctype 2>/dev/null" | awk 'NR>1 {print $1}')
+    [[ ${#vols[@]} -gt 0 ]] || { echo "No $ctype items on $snode:$src."; return 0; }
     echo
     for i in "${!vols[@]}"; do
         srcfile=$(nodecmd "$sip" "pvesm path '${vols[$i]}' 2>/dev/null")
         size=$(nodecmd "$sip" "du -h '$srcfile' 2>/dev/null | cut -f1")
         printf " %2d) %s  [%s]\n" "$((i + 1))" "${vols[$i]}" "${size:-?}"
     done
-    n=$(ask "Backup number(s), e.g. 1,3 ('all' for every one, blank to cancel): ")
+    n=$(ask "Item number(s), e.g. 1,3 ('all' for every one, blank to cancel): ")
     n=${n// /}
     if [[ "${n,,}" == "all" ]]; then
         todo=("${vols[@]}")
@@ -649,20 +663,26 @@ copy_backups_to_node() {
     fi
     [[ ${#todo[@]} -gt 0 ]] || { echo "Cancelled."; return 0; }
 
-    dstdir=$(nodecmd "$dip" "dirname \"\$(pvesm path '$dst:backup/vzdump-qemu-0-2000_01_01-00_00_00.vma.zst' 2>/dev/null)\"")
-    [[ -z "$dstdir" || "$dstdir" == "." ]] && dstdir="/mnt/pve/$dst/dump"
+    dstdir=$(nodecmd "$dip" "dirname \"\$(pvesm path '$dst:$cprefix/$cdummy' 2>/dev/null)\"")
+    [[ -z "$dstdir" || "$dstdir" == "." ]] && dstdir="/mnt/pve/$dst/$cfallback"
     nodecmd "$dip" "mkdir -p '$dstdir'" || { echo "Cannot create $dstdir on $dnode"; return 1; }
 
-    echo "Will copy ${#todo[@]} backup(s) (plus .log/.notes) from $snode:$src to $dnode:$dstdir."
+    echo "Will copy ${#todo[@]} item(s)$([[ $ctype == backup ]] && echo " (plus .log/.notes)") from $snode:$src to $dnode:$dstdir."
     [[ "$(ask 'Continue? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
 
     for volid in "${todo[@]}"; do
         srcfile=$(nodecmd "$sip" "pvesm path '$volid' 2>/dev/null")
-        stem=$(sed -E 's/\.(vma|tar)(\.[a-z0-9]+)?$//' <<<"$srcfile")
-        mapfile -t files < <(nodecmd "$sip" "ls -1p '$stem'.* 2>/dev/null | grep -v '/\$'")
+        if [[ "$ctype" == backup ]]; then
+            stem=$(sed -E 's/\.(vma|tar)(\.[a-z0-9]+)?$//' <<<"$srcfile")
+            mapfile -t files < <(nodecmd "$sip" "ls -1p '$stem'.* 2>/dev/null | grep -v '/\$'")
+        else
+            files=("$srcfile")
+        fi
         [[ ${#files[@]} -gt 0 ]] || { echo "Skip $volid (no local file)."; continue; }
         for f in "${files[@]}"; do
             base=${f##*/}
+            a=$(nodecmd "$sip" "stat -c%s '$f'"); b=$(nodecmd "$dip" "stat -c%s '$dstdir/$base' 2>/dev/null")
+            [[ "$a" == "$b" ]] && { echo "Skip $base (already there, same size)."; continue; }
             if [[ "$sip" == "$dip" ]]; then
                 nodecmd "$sip" "cp -a '$f' '$dstdir/'"
             else
@@ -750,7 +770,7 @@ move_local_storage() {
     echo
     echo " 1) Move backups to another storage (e.g. node-local -> CephFS/NAS)"
     echo " 2) Move guest disks to another storage (e.g. local-lvm -> Ceph or ZFS)"
-    echo " 3) Copy backups between nodes (any node to any node)"
+    echo " 3) Copy backups/ISOs/templates/snippets between nodes (any to any)"
     echo " 4) Migrate guests between nodes (any to any, choose target storage)"
     case "$(ask 'Select: ')" in
         1) move_backups ;;

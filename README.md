@@ -6,7 +6,7 @@
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/linux-set-static-ip.sh)
 ```
 
-## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives, add node to NAS/restricted storage, move backups/guest disks between storages or nodes, remove a node from the cluster)
+## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives, add node to NAS/restricted storage, move backups/ISOs/templates/guest disks between storages or nodes, remove a node from the cluster)
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve.sh)
 ```
