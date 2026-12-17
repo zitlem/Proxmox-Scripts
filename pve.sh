@@ -762,6 +762,112 @@ move_local_storage() {
 }
 
 # ---------------------------------------------------------------------------
+# Remove a node from the cluster
+# Follows the documented procedure: the node must already be powered off and
+# must never be booted again on the cluster network with its old config.
+# Run this on a DIFFERENT, healthy node of the cluster.
+# ---------------------------------------------------------------------------
+remove_node_from_cluster() {
+    local node online ip t out guests=0 ceph_found="" ha_refs cfg=/etc/pve/storage.cfg
+    local id type nodes new backup line
+    local -a others=() stor_id=() stor_nodes=()
+
+    command -v pvecm >/dev/null && [[ -d /etc/pve/nodes ]] || { echo "Not a Proxmox VE cluster node."; return 1; }
+    pvecm status 2>/dev/null | grep -q "Quorate:[[:space:]]*Yes" || { echo "This node has no quorum - cannot change the cluster. Fix quorum first."; return 1; }
+
+    echo "Cluster nodes:"
+    while read -r node ip online; do
+        printf "   %s (%s) %s%s\n" "$node" "$ip" "$([[ $online == 1 ]] && echo online || echo OFFLINE)" "$([[ $node == "$(hostname)" ]] && echo '  <- this node')"
+    done < <(sed -nE 's/^[[:space:]]*"([^"]+)": \{ "id": [0-9]+, "online": ([01]), "ip": "([0-9.]+)".*/\1 \3 \2/p' /etc/pve/.members)
+    echo
+
+    node=$(ask "Node to remove (blank to cancel): ")
+    [[ -n "$node" ]] || { echo "Cancelled."; return 0; }
+    [[ "$node" != "$(hostname)" ]] || { echo "Cannot remove the node you are running on. Run this from another node."; return 1; }
+    [[ -d "/etc/pve/nodes/$node" ]] || { echo "'$node' is not a cluster node."; return 1; }
+
+    online=$(sed -nE "s/^[[:space:]]*\"$node\": \{ \"id\": [0-9]+, \"online\": ([01]).*/\1/p" /etc/pve/.members)
+    if [[ "$online" == "1" ]]; then
+        echo "$node is still ONLINE. Shut it down first and keep it off the cluster network"
+        echo "(or wipe/reinstall it) - it must never rejoin with its old cluster config."
+        return 1
+    fi
+
+    # 1) guests still configured on the node
+    guests=$(ls /etc/pve/nodes/"$node"/qemu-server/*.conf /etc/pve/nodes/"$node"/lxc/*.conf 2>/dev/null | wc -l)
+    if (( guests > 0 )); then
+        echo "$node still has $guests guest config(s):"
+        ls /etc/pve/nodes/"$node"/qemu-server/*.conf /etc/pve/nodes/"$node"/lxc/*.conf 2>/dev/null | sed 's|.*/|   |'
+        echo "Migrate or restore them first (they will be lost from the cluster once the node is removed)."
+        return 1
+    fi
+
+    # 2) Ceph daemons that belong to the node
+    if command -v ceph >/dev/null; then
+        for t in osd mon mds mgr; do
+            out=$(timeout 15 ceph node ls "$t" 2>/dev/null | tr -d ' \n' | grep -o "\"$node\":\[[^]]*\]")
+            [[ -n "$out" ]] && ceph_found+="   $t  $out"$'\n'
+        done
+    fi
+    if [[ -n "$ceph_found" ]]; then
+        echo "Ceph daemons still registered on $node:"
+        printf "%s" "$ceph_found"
+        echo "Remove them first (OSDs must be out, drained and destroyed; mons/mgrs/MDS destroyed),"
+        echo "otherwise Ceph keeps waiting for a node that no longer exists."
+        [[ "$(ask 'Continue anyway? [y/N] ')" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
+    fi
+
+    # 3) HA rules/groups that name the node
+    ha_refs=$(grep -ls "\b$node\b" /etc/pve/ha/groups.cfg /etc/pve/ha/rules.cfg 2>/dev/null)
+    if [[ -n "$ha_refs" ]]; then
+        echo "HA config names $node in: $ha_refs"
+        echo "Edit those (Datacenter -> HA) after removal, or HA may keep trying to use it."
+    fi
+
+    echo
+    echo "About to run: pvecm delnode $node"
+    echo "This cannot be undone. The node must not be powered on in this cluster again."
+    [[ "$(ask "Type the node name ($node) to confirm: ")" == "$node" ]] || { echo "Cancelled."; return 0; }
+
+    if ! pvecm delnode "$node"; then
+        echo "pvecm delnode failed - nothing else was changed."
+        return 1
+    fi
+    echo "Removed $node from the cluster."
+
+    # 4) leftovers: node folder and storage node lists
+    if [[ -d "/etc/pve/nodes/$node" ]] && [[ "$(ask "Delete leftover /etc/pve/nodes/$node folder? [y/N] ")" =~ ^[Yy]$ ]]; then
+        rm -r "/etc/pve/nodes/$node" && echo "Deleted /etc/pve/nodes/$node"
+    fi
+
+    while read -r id type nodes; do
+        [[ ",$nodes," == *",$node,"* ]] || continue
+        new=$(tr ',' '\n' <<<"$nodes" | grep -vx "$node" | paste -sd, -)
+        stor_id+=("$id"); stor_nodes+=("$new")
+        echo "Storage $id: nodes $nodes -> ${new:-<empty = all nodes>}"
+    done < <(awk '
+        /^[A-Za-z0-9_-]+:[ \t]+/ { if (id != "" && nodes != "") print id "\t" type "\t" nodes
+            type = $1; sub(/:$/, "", type); id = $2; nodes = ""; next }
+        /^[ \t]+nodes[ \t]+/ { nodes = $2 }
+        END { if (id != "" && nodes != "") print id "\t" type "\t" nodes }' "$cfg" | tr '\t' ' ')
+    if [[ ${#stor_id[@]} -gt 0 ]] && [[ "$(ask 'Remove the node from these storage node lists? [y/N] ')" =~ ^[Yy]$ ]]; then
+        backup="/root/storage.cfg.backup.$(date +%Y%m%d_%H%M%S)"
+        cp "$cfg" "$backup" && echo "Backed up storage.cfg to $backup"
+        for id in "${!stor_id[@]}"; do
+            if [[ -z "${stor_nodes[$id]}" ]]; then
+                echo "Skip ${stor_id[$id]}: $node was its only node (an empty list would mean ALL nodes). Fix by hand."
+            else
+                pvesm set "${stor_id[$id]}" --nodes "${stor_nodes[$id]}" && echo "Updated ${stor_id[$id]}"
+            fi
+        done
+    fi
+    echo
+    echo "Done. Also remove $node's SSH keys from /etc/pve/priv/authorized_keys if you want, and"
+    echo "check Datacenter -> HA and Ceph (ceph -s) look healthy."
+    pvecm status 2>/dev/null | grep -E "Nodes:|Quorate:|Expected votes:|Total votes:"
+}
+
+# ---------------------------------------------------------------------------
 # Menu
 # ---------------------------------------------------------------------------
 while true; do
@@ -774,6 +880,7 @@ while true; do
     echo " 5) Format a drive (wipe)"
     echo " 6) Add a node to NAS/restricted storage"
     echo " 7) Move local backups / guest disks (to another storage or node)"
+    echo " 8) Remove a node from the cluster"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
@@ -783,6 +890,7 @@ while true; do
         5) format_drive ;;
         6) add_node_to_storage ;;
         7) move_local_storage ;;
+        8) remove_node_from_cluster ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac
