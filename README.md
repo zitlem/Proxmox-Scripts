@@ -3,7 +3,7 @@
 
 ## One-Line Linux Set Static IP)
 ```bash
-bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/linux-set-static-ip.sh)
+bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/linux-set-static-ip.sh)
 ```
 
 ## One-Line PVE Menu (remove subscription nag, update PVE, VLAN bridge, cleanup, format drives for Ceph)
