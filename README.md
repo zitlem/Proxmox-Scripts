@@ -11,6 +11,11 @@ bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/p
 bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/master/linux-set-static-ip.sh)
 ```
 
+## One-Line PVE Update (switch to no-subscription repos and update to latest)
+```bash
+bash <(curl -s https://raw.githubusercontent.com/zitlem/Proxmox-Scripts/main/pve-update.sh)
+```
+
 ## proxmenux
 ```bash
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/MacRimi/ProxMenux/main/install_proxmenux.sh)"
