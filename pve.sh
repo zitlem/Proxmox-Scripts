@@ -118,6 +118,148 @@ REPO
 }
 
 # ---------------------------------------------------------------------------
+# VLAN-aware bridge configuration
+# ---------------------------------------------------------------------------
+configure_vlan() {
+    local RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' NC='\033[0m'
+    local IFACES=/etc/network/interfaces
+    local BACKUP_FILE="$IFACES.backup.$(date +%Y%m%d_%H%M%S)"
+    local BRIDGE_PORT="" PRIMARY_IFACE="" CURRENT_IP="" CURRENT_GATEWAY=""
+    local CURRENT_VLAN="" CURRENT_VLAN_RANGE=""
+    local MGMT_VLAN MGMT_IP GATEWAY_IP VLAN_RANGE CONFIRM BANNER_IP HOST_NAME
+
+    echo -e "${GREEN}=== Proxmox VLAN Configuration ===${NC}\n"
+
+    echo -e "${YELLOW}Creating backup of current configuration...${NC}"
+    cp "$IFACES" "$BACKUP_FILE" || return
+    echo -e "${GREEN}Backup created: $BACKUP_FILE${NC}\n"
+
+    echo -e "${YELLOW}Detecting primary network interface...${NC}"
+    # On Proxmox we need the physical interface, not the bridge
+    BRIDGE_PORT=$(grep -A 10 "^iface vmbr0" "$IFACES" | grep "bridge-ports" | awk '{print $2}' | head -n 1)
+    if [ -n "$BRIDGE_PORT" ] && [ "$BRIDGE_PORT" != "none" ]; then
+        PRIMARY_IFACE="$BRIDGE_PORT"
+    else
+        PRIMARY_IFACE=$(ip -o link show | awk -F': ' '{print $2}' | grep -E '^eth|^enp|^eno|^ens' | head -n 1)
+    fi
+
+    if [ -z "$PRIMARY_IFACE" ]; then
+        echo -e "${RED}Error: Could not detect primary network interface${NC}"
+        echo "Available interfaces:"
+        ip -o link show | awk -F': ' '{print $2}' | grep -v '^lo$'
+        return 1
+    fi
+    echo -e "${GREEN}Detected physical interface: $PRIMARY_IFACE${NC}\n"
+
+    # Current IP: VLAN interface first, then vmbr0, then the physical interface
+    CURRENT_IP=$(ip -4 addr show | grep -A 2 "vmbr0\." | grep -oE 'inet [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' | awk '{print $2}' | head -n 1)
+    if [ -z "$CURRENT_IP" ]; then
+        CURRENT_IP=$(ip -4 addr show vmbr0 2>/dev/null | grep -oE 'inet [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' | awk '{print $2}' | head -n 1)
+    fi
+    if [ -z "$CURRENT_IP" ]; then
+        CURRENT_IP=$(ip -4 addr show "$PRIMARY_IFACE" | grep -oE 'inet [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' | awk '{print $2}' | head -n 1)
+    fi
+    CURRENT_GATEWAY=$(ip route | grep default | awk '{print $3}' | head -n 1)
+
+    if grep -q "bridge-vlan-aware yes" "$IFACES" 2>/dev/null; then
+        CURRENT_VLAN=$(grep -E "^auto vmbr0\.[0-9]+" "$IFACES" | head -n 1 | sed 's/auto vmbr0\.//')
+        CURRENT_VLAN=${CURRENT_VLAN:-1}
+    fi
+    CURRENT_VLAN_RANGE=$(grep "bridge-vids" "$IFACES" 2>/dev/null | awk '{print $2}' | head -n 1)
+    CURRENT_VLAN_RANGE=${CURRENT_VLAN_RANGE:-1-4094}
+
+    echo -e "${YELLOW}Current network configuration:${NC}"
+    echo "  Interface: $PRIMARY_IFACE"
+    echo "  IP/Mask: $CURRENT_IP"
+    echo "  Gateway: $CURRENT_GATEWAY"
+    if [ -n "$CURRENT_VLAN" ]; then
+        echo "  Management VLAN: $CURRENT_VLAN"
+        echo "  VLAN Range: $CURRENT_VLAN_RANGE"
+    fi
+    echo
+
+    MGMT_VLAN=$(ask "Enter management VLAN ID (default: ${CURRENT_VLAN:-1}): ")
+    MGMT_VLAN=${MGMT_VLAN:-${CURRENT_VLAN:-1}}
+    MGMT_IP=$(ask "Enter management IP/mask (default: $CURRENT_IP): ")
+    MGMT_IP=${MGMT_IP:-$CURRENT_IP}
+    GATEWAY_IP=$(ask "Enter gateway IP (default: $CURRENT_GATEWAY): ")
+    GATEWAY_IP=${GATEWAY_IP:-$CURRENT_GATEWAY}
+    VLAN_RANGE=$(ask "Enter VLAN range to allow (default: $CURRENT_VLAN_RANGE): ")
+    VLAN_RANGE=${VLAN_RANGE:-$CURRENT_VLAN_RANGE}
+
+    echo
+    echo -e "${YELLOW}Configuration Summary:${NC}"
+    echo "  Physical Interface: $PRIMARY_IFACE"
+    echo "  Management VLAN: $MGMT_VLAN"
+    echo "  Management IP: $MGMT_IP"
+    echo "  Gateway: $GATEWAY_IP"
+    echo "  Allowed VLANs: $VLAN_RANGE"
+    echo
+
+    CONFIRM=$(ask "Apply this configuration? (yes/no): ")
+    if [ "$CONFIRM" != "yes" ]; then
+        echo -e "${RED}Configuration cancelled${NC}"
+        return 0
+    fi
+
+    echo -e "\n${YELLOW}Writing new network configuration...${NC}"
+    cat > "$IFACES" <<EOF
+# Loopback interface
+auto lo
+iface lo inet loopback
+
+# Physical interface
+auto $PRIMARY_IFACE
+iface $PRIMARY_IFACE inet manual
+
+# VLAN-aware bridge
+auto vmbr0
+iface vmbr0 inet manual
+        bridge-ports $PRIMARY_IFACE
+        bridge-stp off
+        bridge-fd 0
+        bridge-vlan-aware yes
+        bridge-vids $VLAN_RANGE
+
+# Management VLAN interface
+auto vmbr0.$MGMT_VLAN
+iface vmbr0.$MGMT_VLAN inet static
+        address $MGMT_IP
+        gateway $GATEWAY_IP
+
+# Source additional interface configurations
+source /etc/network/interfaces.d/*
+EOF
+    echo -e "${GREEN}Configuration written successfully${NC}\n"
+
+    echo -e "${YELLOW}Updating /etc/hosts with new IP...${NC}"
+    BANNER_IP=${MGMT_IP%%/*}
+    HOST_NAME=$(hostname)
+    cp /etc/hosts "/etc/hosts.backup.$(date +%Y%m%d_%H%M%S)"
+    if grep -q "^[0-9].*$HOST_NAME" /etc/hosts; then
+        sed -i "s/^[0-9].*$HOST_NAME.*/$BANNER_IP $HOST_NAME.local $HOST_NAME pvelocalhost/" /etc/hosts
+    else
+        echo "$BANNER_IP $HOST_NAME.local $HOST_NAME pvelocalhost" >> /etc/hosts
+    fi
+    echo -e "${GREEN}/etc/hosts updated${NC}\n"
+
+    echo -e "${YELLOW}The new configuration has been written but not yet applied.${NC}"
+    echo -e "${YELLOW}You can either:${NC}"
+    echo "  1) Reboot the system (safest option)"
+    echo "  2) Apply with 'ifreload -a' (may lose connection temporarily)"
+    echo
+
+    if [ "$(ask 'Would you like to reboot now? (yes/no): ')" = "yes" ]; then
+        echo -e "${GREEN}Rebooting system...${NC}"
+        reboot
+    else
+        echo -e "${YELLOW}Configuration complete but not applied.${NC}"
+        echo -e "To apply the changes, run: ${GREEN}ifreload -a${NC} or reboot"
+        echo -e "To restore the previous configuration: ${GREEN}cp $BACKUP_FILE $IFACES${NC}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Menu
 # ---------------------------------------------------------------------------
 while true; do
@@ -125,10 +267,12 @@ while true; do
     echo "=== Proxmox VE Scripts ==="
     echo " 1) Remove subscription nag"
     echo " 2) Update PVE (no-subscription repos + full-upgrade)"
+    echo " 3) Configure VLAN-aware bridge (vmbr0)"
     echo " q) Quit"
     case "$(ask 'Select: ')" in
         1) remove_nag ;;
         2) update_pve ;;
+        3) configure_vlan ;;
         q|Q|"") exit 0 ;;
         *) echo "Invalid choice." ;;
     esac
